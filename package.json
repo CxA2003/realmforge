@@ -1,0 +1,28 @@
+{
+  "name": "realmforge",
+  "version": "1.0.0",
+  "private": true,
+  "description": "Unlimited multiplayer AI D&D 5e virtual tabletop powered by Cloudflare Workers (Qwen AI + D1) and Render.",
+  "workspaces": [
+    "shared",
+    "server",
+    "client",
+    "cloudflare-worker"
+  ],
+  "scripts": {
+    "dev:shared": "npm run build -w @realmforge/shared",
+    "dev:server": "npm run dev -w @realmforge/server",
+    "dev:client": "npm run dev -w @realmforge/client",
+    "dev": "npm run build -w @realmforge/shared && npx concurrently -n server,client -c yellow,cyan \"npm run dev -w @realmforge/server\" \"npm run dev -w @realmforge/client\"",
+    "build": "npm run build -w @realmforge/shared && npm run build -w @realmforge/server && npm run build -w @realmforge/client",
+    "start": "npm run start -w @realmforge/server",
+    "typecheck": "npm run typecheck -w @realmforge/shared && npm run typecheck -w @realmforge/cloudflare-worker && npm run typecheck -w @realmforge/server && npm run typecheck -w @realmforge/client",
+    "test": "npm run build -w @realmforge/shared && npm run build -w @realmforge/server && npm run test -w @realmforge/shared && npm run test -w @realmforge/server"
+  },
+  "devDependencies": {
+    "concurrently": "^9.1.2"
+  },
+  "engines": {
+    "node": ">=22.0.0"
+  }
+}

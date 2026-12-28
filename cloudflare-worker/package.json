@@ -1,0 +1,17 @@
+{
+  "name": "@realmforge/cloudflare-worker",
+  "version": "1.0.0",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "dev": "wrangler dev",
+    "deploy": "wrangler deploy",
+    "db:migrate:local": "wrangler d1 execute realmforge-db --local --file=./schema.sql",
+    "db:migrate:remote": "wrangler d1 execute realmforge-db --remote --file=./schema.sql",
+    "typecheck": "tsc -p tsconfig.json --noEmit"
+  },
+  "devDependencies": {
+    "@cloudflare/workers-types": "^4.20250214.0",
+    "typescript": "^5.7.3"
+  }
+}

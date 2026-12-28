@@ -1,0 +1,22 @@
+services:
+  - type: web
+    name: realmforge
+    runtime: node
+    plan: free
+    buildCommand: npm install && npm run build
+    startCommand: npm run start
+    healthCheckPath: /api/health
+    autoDeploy: true
+    envVars:
+      - key: NODE_ENV
+        value: production
+      - key: CF_WORKER_URL
+        sync: false
+      - key: WORKER_SHARED_SECRET
+        generateValue: true
+      - key: OPENAI_BASE_URL
+        sync: false
+      - key: OPENAI_API_KEY
+        sync: false
+      - key: OPENAI_MODEL
+        sync: false
