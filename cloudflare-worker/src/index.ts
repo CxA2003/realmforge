@@ -175,7 +175,7 @@ async function runQwenWithFallback(
   maxTokens = 1600,
 ): Promise<{ text: string; model: string; provider: string }> {
   const primary = env.QWEN_MODEL || '@cf/qwen/qwen3.8-27b';
-  const extras = (env.QWEN_FALLBACK_MODELS || '@cf/qwen/qwen3-30b-a3b-fp8,@cf/qwen/qwq-32b')
+  const extras = (env.QWEN_FALLBACK_MODELS || '@cf/qwen/qwen3-30b-a3b-fp8')
     .split(',')
     .map((m) => m.trim())
     .filter(Boolean);
@@ -188,7 +188,6 @@ async function runQwenWithFallback(
         messages,
         max_tokens: maxTokens,
         temperature: 0.75,
-        chat_template_kwargs: { enable_thinking: false },
       })) as { response?: string; choices?: Array<{ message?: { content?: string } }> };
 
       const text =
