@@ -78,11 +78,25 @@ function parseDmResponse(rawText: string): Record<string, unknown> {
         return parsed;
       }
     } catch {
-      // fall through to raw narration
+      // fall through to partial JSON extraction
+    }
+  }
+  // Recover cleanly from truncated JSON so raw braces never leak into narration
+  const narMatch = /"narration"\s*:\s*"((?:[^"\\]|\\.)*)"/.exec(cleaned);
+  if (narMatch?.[1]) {
+    try {
+      const narration = JSON.parse(`"${narMatch[1]}"`);
+      if (typeof narration === 'string' && narration.trim()) {
+        return { narration };
+      }
+    } catch {
+      return { narration: narMatch[1].replace(/\\"/g, '"').replace(/\\n/g, '\n') };
     }
   }
   return {
-    narration: cleaned || 'The torchlight flickers across ancient stone as the realm holds its breath.',
+    narration:
+      (cleaned && !cleaned.trimStart().startsWith('{') ? cleaned : '') ||
+      'The torchlight flickers across ancient stone as the realm holds its breath.',
   };
 }
 
@@ -158,10 +172,10 @@ function buildDmUserPrompt(body: DmNarrateBody): string {
 async function runQwenWithFallback(
   env: Env,
   messages: Array<{ role: 'system' | 'user' | 'assistant'; content: string }>,
-  maxTokens = 850,
+  maxTokens = 1600,
 ): Promise<{ text: string; model: string; provider: string }> {
-  const primary = env.QWEN_MODEL || '@cf/qwen/qwen3-30b-a3b-fp8';
-  const extras = (env.QWEN_FALLBACK_MODELS || '@cf/qwen/qwen3.8-27b,@cf/qwen/qwq-32b')
+  const primary = env.QWEN_MODEL || '@cf/qwen/qwen3.8-27b';
+  const extras = (env.QWEN_FALLBACK_MODELS || '@cf/qwen/qwen3-30b-a3b-fp8,@cf/qwen/qwq-32b')
     .split(',')
     .map((m) => m.trim())
     .filter(Boolean);
@@ -174,6 +188,7 @@ async function runQwenWithFallback(
         messages,
         max_tokens: maxTokens,
         temperature: 0.75,
+        chat_template_kwargs: { enable_thinking: false },
       })) as { response?: string; choices?: Array<{ message?: { content?: string } }> };
 
       const text =
