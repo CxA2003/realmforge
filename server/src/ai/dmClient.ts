@@ -94,7 +94,7 @@ export function getAiStatus(): {
       mode: 'cloudflare-qwen',
       workerConfigured,
       openaiConfigured,
-      model: process.env.CF_QWEN_MODEL?.trim() || '@cf/qwen/qwen3-30b-a3b-fp8',
+      model: process.env.CF_QWEN_MODEL?.trim() || '@cf/qwen/qwen3.8-27b',
     };
   }
   if (openaiConfigured) {

@@ -265,10 +265,45 @@ function buildDmUserPrompt(body: DmNarrateBody): string {
   ].join('\n');
 }
 
+function extractAiText(result: unknown, requireJsonNarration: boolean): string {
+  if (!result || typeof result !== 'object') return '';
+  const r = result as {
+    response?: unknown;
+    choices?: Array<{
+      message?: {
+        content?: unknown;
+        reasoning_content?: unknown;
+        reasoning?: unknown;
+      };
+    }>;
+  };
+  if (typeof r.response === 'string' && r.response.trim().length > 0) {
+    return r.response;
+  }
+  const msg = r.choices?.[0]?.message;
+  if (typeof msg?.content === 'string' && msg.content.trim().length > 0) {
+    return msg.content;
+  }
+  // Cloudflare Workers AI quirk: with reasoning_effort='none', output can land in reasoning_content / reasoning
+  const fallbackField =
+    typeof msg?.reasoning_content === 'string' && msg.reasoning_content.trim().length > 0
+      ? msg.reasoning_content
+      : typeof msg?.reasoning === 'string' && msg.reasoning.trim().length > 0
+        ? msg.reasoning
+        : '';
+  if (fallbackField) {
+    if (!requireJsonNarration || fallbackField.includes('"narration"')) {
+      return fallbackField;
+    }
+  }
+  return '';
+}
+
 async function runQwenWithFallback(
   env: Env,
   messages: Array<{ role: 'system' | 'user' | 'assistant'; content: string }>,
-  maxTokens = 1600,
+  maxTokens = 2048,
+  requireJsonNarration = false,
 ): Promise<{ text: string; model: string; provider: string }> {
   const primary = env.QWEN_MODEL || '@cf/qwen/qwen3.8-27b';
   const extras = (env.QWEN_FALLBACK_MODELS || '@cf/qwen/qwen3-30b-a3b-fp8')
@@ -277,24 +312,44 @@ async function runQwenWithFallback(
     .filter(Boolean);
   const candidates = Array.from(new Set([primary, ...extras]));
 
-  let lastError: unknown = null;
+  // Copy messages and append /no_think to the last user message so Qwen3 skips long thinking chains
+  const preparedMessages = messages.map((m, idx) =>
+    idx === messages.length - 1 && m.role === 'user' && !m.content.includes('/no_think')
+      ? { ...m, content: `${m.content}\n/no_think` }
+      : m,
+  );
+
+  const errors: string[] = [];
   for (const model of candidates) {
     try {
-      const result = (await env.AI.run(model as keyof AiModels, {
-        messages,
-        max_tokens: maxTokens,
-        temperature: 0.75,
-      })) as { response?: string; choices?: Array<{ message?: { content?: string } }> };
+      let result: unknown;
+      try {
+        result = await env.AI.run(model as keyof AiModels, {
+          messages: preparedMessages,
+          max_tokens: maxTokens,
+          temperature: 0.75,
+          reasoning_effort: 'none',
+        } as unknown as AiTextGenerationInput);
+      } catch (paramErr) {
+        const msg = paramErr instanceof Error ? paramErr.message : String(paramErr);
+        if (/reasoning_effort|additionalProperties|invalid|schema|400/i.test(msg)) {
+          result = await env.AI.run(model as keyof AiModels, {
+            messages: preparedMessages,
+            max_tokens: maxTokens,
+            temperature: 0.75,
+          });
+        } else {
+          throw paramErr;
+        }
+      }
 
-      const text =
-        typeof result?.response === 'string'
-          ? result.response
-          : result?.choices?.[0]?.message?.content ?? '';
+      const text = extractAiText(result, requireJsonNarration);
       if (text.trim().length > 0) {
         return { text, model, provider: 'cloudflare-workers-ai' };
       }
+      errors.push(`${model}: empty response`);
     } catch (err) {
-      lastError = err;
+      errors.push(`${model}: ${err instanceof Error ? err.message : String(err)}`);
     }
   }
 
@@ -308,7 +363,7 @@ async function runQwenWithFallback(
         'Content-Type': 'application/json',
         Authorization: `Bearer ${env.FALLBACK_OPENAI_KEY}`,
       },
-      body: JSON.stringify({ model, messages, max_tokens: maxTokens, temperature: 0.75 }),
+      body: JSON.stringify({ model, messages: preparedMessages, max_tokens: maxTokens, temperature: 0.75 }),
     });
     if (resp.ok) {
       const data = (await resp.json()) as {
@@ -321,9 +376,7 @@ async function runQwenWithFallback(
     }
   }
 
-  throw new Error(
-    `All Qwen models failed: ${lastError instanceof Error ? lastError.message : String(lastError)}`,
-  );
+  throw new Error(`All Qwen models failed: ${errors.join(' | ')}`);
 }
 
 async function handleDbRoute(request: Request, env: Env, path: string): Promise<Response> {
@@ -578,7 +631,7 @@ export default {
       return json({
         ok: true,
         service: 'realmforge-worker',
-        model: env.QWEN_MODEL || '@cf/qwen/qwen3-30b-a3b-fp8',
+        model: env.QWEN_MODEL || '@cf/qwen/qwen3.8-27b',
         d1Bound: Boolean(env.DB),
         aiBound: Boolean(env.AI),
       });
@@ -595,10 +648,15 @@ export default {
       try {
         if (path === '/api/dm/narrate' && request.method === 'POST') {
           const body = (await request.json()) as DmNarrateBody;
-          const result = await runQwenWithFallback(env, [
-            { role: 'system', content: buildDmSystemPrompt() },
-            { role: 'user', content: buildDmUserPrompt(body) },
-          ]);
+          const result = await runQwenWithFallback(
+            env,
+            [
+              { role: 'system', content: buildDmSystemPrompt() },
+              { role: 'user', content: buildDmUserPrompt(body) },
+            ],
+            2048,
+            true,
+          );
           const parsed = parseDmResponse(result.text);
           return json({
             ...parsed,
