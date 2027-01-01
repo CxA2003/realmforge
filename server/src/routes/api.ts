@@ -21,22 +21,32 @@ import {
   takeShortRest,
   validateImageDataUrl,
   validateTokenMove,
-  type AbilityKey,
-  type ActiveEffect,
-  type AmbientEffect,
-  type Campaign,
-  type CampaignNote,
-  type Character,
-  type CharacterWizardInput,
-  type CoverTheme,
-  type FeedMessage,
-  type JournalCategory,
-  type MapBiome,
-  type MapTemplate,
-  type PlayerSession,
-  type SkillKey,
 } from '@realmforge/shared';
-import { generateFlavorText, getAiStatus, narrateWithDm, type ByokConfig } from '../ai/dmClient.js';
+import type {
+  AbilityKey,
+  ActiveEffect,
+  AmbientEffect,
+  Campaign,
+  CampaignNote,
+  Character,
+  CharacterWizardInput,
+  CoverTheme,
+  DmStructuredResponse,
+  FeedMessage,
+  JournalCategory,
+  MapBiome,
+  MapTemplate,
+  PlayerSession,
+  SkillKey,
+} from '@realmforge/shared';
+import {
+  buildPartyAwareSuggestions,
+  generateFlavorText,
+  getAiStatus,
+  narrateWithDm,
+  type ByokConfig,
+  type DmRollContext,
+} from '../ai/dmClient.js';
 import type { StorageAdapter } from '../storage/types.js';
 import type { CampaignHub } from '../ws/hub.js';
 
@@ -536,6 +546,11 @@ export function createApiRouter(storage: StorageAdapter, hub: CampaignHub): Rout
       };
       await storage.saveNote(openingQuest);
 
+      const introSuggestions = buildPartyAwareSuggestions(
+        [{ name: ch.name, classId: ch.classId, skills: ch.skillProficiencies }],
+        title,
+        biome === 'tavern' ? 'npc' : 'general',
+      );
       const introMsg = makeMessage(campaign.id, {
         kind: 'dm',
         senderName: 'RealmForge DM',
@@ -544,6 +559,7 @@ export function createApiRouter(storage: StorageAdapter, hub: CampaignHub): Rout
         requestedChecks: [
           { skill: 'perception', dc: 12, reason: 'Scan the room for quiet threats or watching eyes' },
         ],
+        suggestedActions: introSuggestions,
       });
       await storage.addFeedMessage(introMsg);
 
@@ -697,6 +713,225 @@ export function createApiRouter(storage: StorageAdapter, hub: CampaignHub): Rout
     }),
   );
 
+  router.delete(
+    '/campaigns/:id',
+    asyncHandler(async (req, res) => {
+      const campaign = await storage.getCampaign(req.params.id);
+      if (!campaign) {
+        res.status(404).json({ error: 'Campaign not found.' });
+        return;
+      }
+      if (campaign.ownerId !== req.player!.id) {
+        res.status(403).json({ error: 'Only the campaign owner can delete this campaign.' });
+        return;
+      }
+      await storage.deleteCampaign(campaign.id);
+      hub.broadcast(campaign.id, 'campaign:deleted', { campaignId: campaign.id });
+      res.json({ ok: true, id: campaign.id });
+    }),
+  );
+
+  async function applyDmTurn(params: {
+    campaign: Campaign;
+    party: Character[];
+    memberCharacterId?: string;
+    dmResp: DmStructuredResponse;
+    suggestionHint?: 'combat' | 'npc' | 'clue' | 'danger' | 'general';
+  }): Promise<{ dmMessage: FeedMessage; npcMessages: FeedMessage[]; campaign: Campaign }> {
+    const { campaign, party, memberCharacterId, dmResp } = params;
+
+    if (dmResp.sceneTitle) {
+      campaign.currentScene = dmResp.sceneTitle.slice(0, 80);
+      campaign.battleMap.title = campaign.currentScene;
+    }
+    if (dmResp.worldSummaryUpdate) {
+      campaign.worldSummary = dmResp.worldSummaryUpdate.slice(0, 1500);
+    }
+
+    // Apply loot or XP deterministically
+    if (dmResp.lootOrXp && memberCharacterId) {
+      const ch = await storage.getCharacter(memberCharacterId);
+      if (ch) {
+        if (dmResp.lootOrXp.xp && dmResp.lootOrXp.xp > 0) ch.xp += Math.round(dmResp.lootOrXp.xp);
+        if (dmResp.lootOrXp.gold && dmResp.lootOrXp.gold > 0) ch.gold += Math.round(dmResp.lootOrXp.gold);
+        if (Array.isArray(dmResp.lootOrXp.items)) {
+          for (const item of dmResp.lootOrXp.items) {
+            ch.inventory.push({
+              id: generateId('itm'),
+              name: String(item.name).slice(0, 60),
+              qty: Math.max(1, Number(item.qty || 1)),
+              weight: 1,
+              notes: item.notes ? String(item.notes).slice(0, 100) : undefined,
+            });
+          }
+        }
+        ch.updatedAt = new Date().toISOString();
+        await storage.saveCharacter(ch);
+      }
+    }
+
+    // Apply encounter trigger deterministically
+    if (dmResp.startCombat && !campaign.combat?.active && dmResp.startCombat.enemies?.length) {
+      const combat = createCombatState(party, dmResp.startCombat.enemies);
+      campaign.combat = combat;
+      const biome: MapBiome = dmResp.startCombat.biome || campaign.battleMap.biome || 'dungeon';
+      campaign.battleMap = generateProceduralBattleMap(
+        biome,
+        dmResp.startCombat.title || campaign.currentScene,
+        party,
+        combat.combatants.filter((c) => c.kind === 'enemy'),
+      );
+    }
+
+    campaign.updatedAt = new Date().toISOString();
+    await storage.saveCampaign(campaign);
+
+    const npcList = Array.isArray(dmResp.npcMessages)
+      ? dmResp.npcMessages
+          .filter((n) => n && typeof n.speaker === 'string' && n.speaker.trim() && typeof n.content === 'string' && n.content.trim())
+          .slice(0, 3)
+      : [];
+
+    const fallbackHint: 'combat' | 'npc' | 'clue' | 'danger' | 'general' =
+      params.suggestionHint ??
+      (campaign.combat?.active ? 'combat' : npcList.length > 0 ? 'npc' : 'general');
+
+    const rawSuggestions = Array.isArray(dmResp.suggestedActions)
+      ? dmResp.suggestedActions
+          .map((s) => (typeof s === 'string' ? s.trim().slice(0, 120) : ''))
+          .filter(Boolean)
+          .slice(0, 3)
+      : [];
+
+    const fallbackSuggestions = buildPartyAwareSuggestions(
+      party.map((c) => ({
+        name: c.name,
+        classId: c.classId,
+        skills: c.skillProficiencies,
+        spells: c.spells.slice(0, 4).map((s) => s.name),
+      })),
+      campaign.currentScene,
+      fallbackHint,
+    );
+
+    const suggestedActions =
+      rawSuggestions.length === 3
+        ? rawSuggestions
+        : [...rawSuggestions, ...fallbackSuggestions.filter((f) => !rawSuggestions.includes(f))].slice(0, 3);
+
+    const hasNpcTail = npcList.length > 0;
+    const dmMsg = makeMessage(campaign.id, {
+      kind: 'dm',
+      senderName: 'RealmForge DM',
+      senderRole: 'dm',
+      content: dmResp.narration,
+      ...(!hasNpcTail
+        ? {
+            requestedChecks: dmResp.requestedChecks,
+            suggestedActions,
+          }
+        : {}),
+      metadata: {
+        provider: dmResp.provider,
+        model: dmResp.model,
+        lootOrXp: dmResp.lootOrXp,
+      },
+    });
+    await storage.addFeedMessage(dmMsg);
+    hub.broadcast(campaign.id, 'feed:message', dmMsg);
+
+    const npcMsgs: FeedMessage[] = [];
+    for (let i = 0; i < npcList.length; i++) {
+      const npc = npcList[i];
+      const isLast = i === npcList.length - 1;
+      const npcMsg = makeMessage(campaign.id, {
+        kind: 'dm',
+        senderName: npc.speaker.trim().slice(0, 48),
+        senderRole: 'npc',
+        speakerTitle: npc.title?.trim().slice(0, 40) || undefined,
+        content: npc.content.trim().slice(0, 800),
+        ...(isLast
+          ? {
+              requestedChecks: dmResp.requestedChecks,
+              suggestedActions,
+            }
+          : {}),
+        metadata: {
+          provider: dmResp.provider,
+          model: dmResp.model,
+        },
+      });
+      await storage.addFeedMessage(npcMsg);
+      hub.broadcast(campaign.id, 'feed:message', npcMsg);
+      npcMsgs.push(npcMsg);
+    }
+
+    // Two-way automatic Journal upsert with case-insensitive title deduplication
+    const touchedTitles: string[] = [];
+    if (Array.isArray(dmResp.journalUpdates) && dmResp.journalUpdates.length > 0) {
+      const allNotes = await storage.listNotes(campaign.id);
+      const nowIso = new Date().toISOString();
+      for (const upd of dmResp.journalUpdates.slice(0, 4)) {
+        const cleanTitle = String(upd.title || '').trim().slice(0, 80);
+        const cleanContent = String(upd.content || '').trim().slice(0, 1200);
+        if (!cleanTitle || !cleanContent) continue;
+
+        const existing = allNotes.find(
+          (n) => n.title.toLowerCase() === cleanTitle.toLowerCase(),
+        );
+        if (existing) {
+          if (!existing.bodyMd.includes(cleanContent)) {
+            existing.bodyMd = `${existing.bodyMd}\n\n- ${cleanContent}`.slice(0, 4000);
+          }
+          existing.status = upd.action === 'resolve' ? 'resolved' : 'updated';
+          existing.tags = Array.from(new Set([...(existing.tags ?? []), ...(upd.tags ?? [])])).slice(0, 12);
+          existing.autoUpdated = true;
+          existing.sourceMessageId = dmMsg.id;
+          existing.updatedAt = nowIso;
+          await storage.saveNote(existing);
+          touchedTitles.push(existing.title);
+        } else {
+          const newNote: CampaignNote = {
+            id: generateId('note'),
+            campaignId: campaign.id,
+            category: (['quest', 'npc', 'location', 'clue', 'faction', 'lore'].includes(upd.category)
+              ? upd.category
+              : 'lore') as JournalCategory,
+            questTier: upd.category === 'quest' ? 'secondary' : undefined,
+            title: cleanTitle,
+            bodyMd: cleanContent,
+            status: upd.action === 'resolve' ? 'resolved' : 'active',
+            tags: Array.isArray(upd.tags) ? upd.tags.slice(0, 10) : [],
+            pinned: false,
+            visibility: 'party',
+            autoUpdated: true,
+            sourceMessageId: dmMsg.id,
+            updatedAt: nowIso,
+          };
+          await storage.saveNote(newNote);
+          allNotes.push(newNote);
+          touchedTitles.push(newNote.title);
+        }
+      }
+      if (touchedTitles.length > 0) {
+        const updatedList = await storage.listNotes(campaign.id);
+        hub.broadcast(campaign.id, 'journal:updated', updatedList);
+        const toastMsg = makeMessage(campaign.id, {
+          kind: 'system',
+          senderName: 'Journal',
+          senderRole: 'system',
+          content: `Journal Updated: ${touchedTitles.join(', ')}`,
+          metadata: { toast: true, kind: 'journal' },
+        });
+        await storage.addFeedMessage(toastMsg);
+        hub.broadcast(campaign.id, 'feed:message', toastMsg);
+      }
+    }
+
+    hub.broadcast(campaign.id, 'campaign:state', campaign);
+    return { dmMessage: dmMsg, npcMessages: npcMsgs, campaign };
+  }
+
   // --- Player Action -> Rules + AI DM ---
   router.post(
     '/campaigns/:id/action',
@@ -712,6 +947,30 @@ export function createApiRouter(storage: StorageAdapter, hub: CampaignHub): Rout
         res.status(400).json({ error: 'Action text or image attachment is required.' });
         return;
       }
+
+      // Optional manual DM / NPC speaker mode for campaign owner
+      const speakAs = req.body?.speakAs as { name?: string; title?: string; role?: 'npc' | 'dm' } | undefined;
+      if (speakAs && typeof speakAs.name === 'string' && speakAs.name.trim()) {
+        if (campaign.ownerId !== req.player!.id) {
+          res.status(403).json({ error: 'Only the campaign owner can speak as an NPC or DM.' });
+          return;
+        }
+        const speakerRole = speakAs.role === 'dm' ? 'dm' : 'npc';
+        const npcMsg = makeMessage(campaign.id, {
+          kind: 'dm',
+          senderName: speakAs.name.trim().slice(0, 48),
+          senderRole: speakerRole,
+          speakerTitle: speakAs.title?.trim().slice(0, 40) || undefined,
+          content: text || '(shared an image)',
+          imageUrl,
+          metadata: { manualSpeaker: true },
+        });
+        await storage.addFeedMessage(npcMsg);
+        hub.broadcast(campaign.id, 'feed:message', npcMsg);
+        res.json({ playerMessage: npcMsg, campaign });
+        return;
+      }
+
       const member = campaign.members.find((m) => m.playerId === req.player!.id);
       const actorName = member?.characterName || req.player!.name;
 
@@ -751,140 +1010,26 @@ export function createApiRouter(storage: StorageAdapter, hub: CampaignHub): Rout
           byok: getByokFromHeaders(req),
         });
 
-        // Apply scene / memory updates
-        if (dmResp.sceneTitle) {
-          campaign.currentScene = dmResp.sceneTitle.slice(0, 80);
-          campaign.battleMap.title = campaign.currentScene;
-        }
-        if (dmResp.worldSummaryUpdate) {
-          campaign.worldSummary = dmResp.worldSummaryUpdate.slice(0, 1500);
-        }
-
-        // Apply loot or XP deterministically
-        if (dmResp.lootOrXp && member?.characterId) {
-          const ch = await storage.getCharacter(member.characterId);
-          if (ch) {
-            if (dmResp.lootOrXp.xp && dmResp.lootOrXp.xp > 0) ch.xp += Math.round(dmResp.lootOrXp.xp);
-            if (dmResp.lootOrXp.gold && dmResp.lootOrXp.gold > 0) ch.gold += Math.round(dmResp.lootOrXp.gold);
-            if (Array.isArray(dmResp.lootOrXp.items)) {
-              for (const item of dmResp.lootOrXp.items) {
-                ch.inventory.push({
-                  id: generateId('itm'),
-                  name: String(item.name).slice(0, 60),
-                  qty: Math.max(1, Number(item.qty || 1)),
-                  weight: 1,
-                  notes: item.notes ? String(item.notes).slice(0, 100) : undefined,
-                });
-              }
-            }
-            ch.updatedAt = new Date().toISOString();
-            await storage.saveCharacter(ch);
-          }
-        }
-
-        // Apply encounter trigger deterministically
-        if (dmResp.startCombat && !campaign.combat?.active && dmResp.startCombat.enemies?.length) {
-          const combat = createCombatState(party, dmResp.startCombat.enemies);
-          campaign.combat = combat;
-          const biome: MapBiome = dmResp.startCombat.biome || campaign.battleMap.biome || 'dungeon';
-          campaign.battleMap = generateProceduralBattleMap(
-            biome,
-            dmResp.startCombat.title || campaign.currentScene,
-            party,
-            combat.combatants.filter((c) => c.kind === 'enemy'),
-          );
-        }
-
-        campaign.updatedAt = new Date().toISOString();
-        await storage.saveCampaign(campaign);
-
-        const dmMsg = makeMessage(campaign.id, {
-          kind: 'dm',
-          senderName: 'RealmForge DM',
-          senderRole: 'dm',
-          content: dmResp.narration,
-          requestedChecks: dmResp.requestedChecks,
-          metadata: {
-            provider: dmResp.provider,
-            model: dmResp.model,
-            lootOrXp: dmResp.lootOrXp,
-          },
+        const turn = await applyDmTurn({
+          campaign,
+          party,
+          memberCharacterId: member?.characterId,
+          dmResp,
         });
-        await storage.addFeedMessage(dmMsg);
-        hub.broadcast(campaign.id, 'feed:message', dmMsg);
 
-        // Two-way automatic Journal upsert with case-insensitive title deduplication
-        const touchedTitles: string[] = [];
-        if (Array.isArray(dmResp.journalUpdates) && dmResp.journalUpdates.length > 0) {
-          const allNotes = await storage.listNotes(campaign.id);
-          const nowIso = new Date().toISOString();
-          for (const upd of dmResp.journalUpdates.slice(0, 4)) {
-            const cleanTitle = String(upd.title || '').trim().slice(0, 80);
-            const cleanContent = String(upd.content || '').trim().slice(0, 1200);
-            if (!cleanTitle || !cleanContent) continue;
-
-            const existing = allNotes.find(
-              (n) => n.title.toLowerCase() === cleanTitle.toLowerCase(),
-            );
-            if (existing) {
-              if (!existing.bodyMd.includes(cleanContent)) {
-                existing.bodyMd = `${existing.bodyMd}\n\n- ${cleanContent}`.slice(0, 4000);
-              }
-              existing.status = upd.action === 'resolve' ? 'resolved' : 'updated';
-              existing.tags = Array.from(new Set([...(existing.tags ?? []), ...(upd.tags ?? [])])).slice(0, 12);
-              existing.autoUpdated = true;
-              existing.sourceMessageId = dmMsg.id;
-              existing.updatedAt = nowIso;
-              await storage.saveNote(existing);
-              touchedTitles.push(existing.title);
-            } else {
-              const newNote: CampaignNote = {
-                id: generateId('note'),
-                campaignId: campaign.id,
-                category: (['quest', 'npc', 'location', 'clue', 'faction', 'lore'].includes(upd.category)
-                  ? upd.category
-                  : 'lore') as JournalCategory,
-                questTier: upd.category === 'quest' ? 'secondary' : undefined,
-                title: cleanTitle,
-                bodyMd: cleanContent,
-                status: upd.action === 'resolve' ? 'resolved' : 'active',
-                tags: Array.isArray(upd.tags) ? upd.tags.slice(0, 10) : [],
-                pinned: false,
-                visibility: 'party',
-                autoUpdated: true,
-                sourceMessageId: dmMsg.id,
-                updatedAt: nowIso,
-              };
-              await storage.saveNote(newNote);
-              allNotes.push(newNote);
-              touchedTitles.push(newNote.title);
-            }
-          }
-          if (touchedTitles.length > 0) {
-            const updatedList = await storage.listNotes(campaign.id);
-            hub.broadcast(campaign.id, 'journal:updated', updatedList);
-            const toastMsg = makeMessage(campaign.id, {
-              kind: 'system',
-              senderName: 'Journal',
-              senderRole: 'system',
-              content: `Journal Updated: ${touchedTitles.join(', ')}`,
-              metadata: { toast: true, kind: 'journal' },
-            });
-            await storage.addFeedMessage(toastMsg);
-            hub.broadcast(campaign.id, 'feed:message', toastMsg);
-          }
-        }
-
-        hub.broadcast(campaign.id, 'campaign:state', campaign);
-
-        res.json({ playerMessage: playerMsg, dmMessage: dmMsg, campaign });
+        res.json({
+          playerMessage: playerMsg,
+          dmMessage: turn.dmMessage,
+          npcMessages: turn.npcMessages,
+          campaign: turn.campaign,
+        });
       } finally {
         hub.broadcast(campaign.id, 'dm:typing', { active: false });
       }
     }),
   );
 
-  // --- Deterministic Dice / Checks ---
+  // --- Deterministic Dice / Checks + Immediate DM Consequence ---
   router.post(
     '/campaigns/:id/roll',
     asyncHandler(async (req, res) => {
@@ -895,20 +1040,27 @@ export function createApiRouter(storage: StorageAdapter, hub: CampaignHub): Rout
       }
       const member = campaign.members.find((m) => m.playerId === req.player!.id);
       const ch = member ? await storage.getCharacter(member.characterId) : null;
+      const actorName = member?.characterName || req.player!.name;
       const b = req.body ?? {};
       const advantage = Boolean(b.advantage);
       const disadvantage = Boolean(b.disadvantage);
       const dc = typeof b.dc === 'number' ? b.dc : undefined;
+      const sourceMessageId = typeof b.sourceMessageId === 'string' ? b.sourceMessageId : undefined;
+      const checkIndex = typeof b.checkIndex === 'number' ? b.checkIndex : undefined;
+      const reason = typeof b.reason === 'string' ? b.reason.slice(0, 160) : undefined;
+      const triggerDm = b.triggerDm !== false;
 
       let roll;
       let content = '';
+      let success: boolean | undefined;
 
       if (b.skill && ch) {
         const resCheck = performSkillCheck(ch, b.skill as SkillKey, { advantage, disadvantage, dc });
         roll = resCheck.roll;
-        const outcome =
+        success = resCheck.success;
+        const outcomeStr =
           resCheck.success === undefined ? '' : resCheck.success ? ' — SUCCESS!' : ' — Failed';
-        content = `${ch.name} rolled ${roll.label}: ${roll.total}${outcome}`;
+        content = `${ch.name} rolled ${roll.label}: ${roll.total}${outcomeStr}`;
       } else if (b.ability && ch) {
         const resSave = performSavingThrow(ch, b.ability as AbilityKey, {
           advantage,
@@ -916,9 +1068,10 @@ export function createApiRouter(storage: StorageAdapter, hub: CampaignHub): Rout
           dc,
         });
         roll = resSave.roll;
-        const outcome =
+        success = resSave.success;
+        const outcomeStr =
           resSave.success === undefined ? '' : resSave.success ? ' — SAVED!' : ' — Failed';
-        content = `${ch.name} rolled ${roll.label}: ${roll.total}${outcome}`;
+        content = `${ch.name} rolled ${roll.label}: ${roll.total}${outcomeStr}`;
       } else {
         const notation = String(b.notation || '1d20');
         roll = rollDice(notation, {
@@ -926,20 +1079,113 @@ export function createApiRouter(storage: StorageAdapter, hub: CampaignHub): Rout
           disadvantage,
           label: typeof b.label === 'string' ? b.label.slice(0, 60) : `${notation} Roll`,
         });
-        content = `${member?.characterName || req.player!.name} rolled ${roll.label}: ${roll.total}`;
+        if (dc !== undefined) {
+          success = roll.isCrit || (!roll.isFumble && roll.total >= dc);
+          const outcomeStr = success ? ' — SUCCESS!' : ' — Failed';
+          content = `${actorName} rolled ${roll.label}: ${roll.total} (DC ${dc})${outcomeStr}`;
+        } else {
+          content = `${actorName} rolled ${roll.label}: ${roll.total}`;
+        }
       }
+
+      const outcome: DmRollContext['outcome'] = roll.isCrit
+        ? 'critical_success'
+        : roll.isFumble
+          ? 'critical_failure'
+          : success === true
+            ? 'success'
+            : success === false
+              ? 'failure'
+              : 'rolled';
 
       const msg = makeMessage(campaign.id, {
         kind: 'dice',
-        senderName: member?.characterName || req.player!.name,
+        senderName: actorName,
         senderRole: 'player',
         characterId: ch?.id,
         content,
         roll,
+        metadata: {
+          sourceMessageId,
+          checkIndex,
+          dc,
+          success,
+          outcome,
+          skill: typeof b.skill === 'string' ? b.skill : undefined,
+          ability: typeof b.ability === 'string' ? b.ability : undefined,
+          reason,
+        },
       });
       await storage.addFeedMessage(msg);
       hub.broadcast(campaign.id, 'feed:message', msg);
-      res.json({ message: msg, roll });
+
+      if (!triggerDm) {
+        res.json({ message: msg, roll });
+        return;
+      }
+
+      hub.broadcast(campaign.id, 'dm:typing', { active: true });
+      try {
+        const [party, recentMessages, existingNotes] = await Promise.all([
+          loadPartyCharacters(campaign),
+          storage.listFeedMessages(campaign.id, 14),
+          storage.listNotes(campaign.id),
+        ]);
+
+        const rollContext: DmRollContext = {
+          actor: actorName,
+          label: roll.label || roll.notation,
+          notation: roll.notation,
+          total: roll.total,
+          naturalRoll: roll.kept?.[0],
+          modifier: roll.modifier,
+          dc,
+          outcome,
+          reason,
+        };
+
+        const outcomeLabel =
+          outcome === 'critical_success'
+            ? 'CRITICAL SUCCESS (NAT 20)'
+            : outcome === 'critical_failure'
+              ? 'CRITICAL FAILURE (NAT 1)'
+              : outcome === 'success'
+                ? 'SUCCESS'
+                : outcome === 'failure'
+                  ? 'FAILED'
+                  : 'ROLLED';
+
+        const dmResp = await narrateWithDm({
+          campaign,
+          party,
+          recentMessages,
+          notes: existingNotes,
+          rollContext,
+          playerAction: `[DICE CHECK RESOLVED] ${actorName} rolled ${rollContext.label}: ${roll.total}${
+            dc !== undefined ? ` vs DC ${dc}` : ''
+          } — ${outcomeLabel}.${reason ? ` Stakes: ${reason}` : ''} Narrate what happens right now.`,
+          playerName: req.player!.name,
+          characterName: ch?.name,
+          byok: getByokFromHeaders(req),
+        });
+
+        const turn = await applyDmTurn({
+          campaign,
+          party,
+          memberCharacterId: member?.characterId,
+          dmResp,
+        });
+
+        res.json({
+          message: msg,
+          roll,
+          dmMessage: turn.dmMessage,
+          npcMessages: turn.npcMessages,
+          campaign: turn.campaign,
+        });
+      } finally {
+        hub.broadcast(campaign.id, 'dm:typing', { active: false });
+      }
     }),
   );
 

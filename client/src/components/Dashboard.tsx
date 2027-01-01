@@ -7,6 +7,7 @@ import { CLASSES, COVER_THEMES, MAP_BIOMES, RACES } from '../lib/srdData';
 import { CampaignCover, DmPortrait, HeroCrest } from './Artwork';
 
 export function Dashboard({
+  playerId,
   playerName,
   campaigns,
   heroes,
@@ -14,7 +15,9 @@ export function Dashboard({
   onOpenCampaign,
   onNewHero,
   onCampaignCreatedOrJoined,
+  onDeleteCampaign,
 }: {
+  playerId: string;
   playerName: string;
   campaigns: Campaign[];
   heroes: Character[];
@@ -22,8 +25,12 @@ export function Dashboard({
   onOpenCampaign: (id: string) => void;
   onNewHero: () => void;
   onCampaignCreatedOrJoined: (camp: Campaign) => void;
+  onDeleteCampaign: (id: string) => Promise<void>;
 }) {
   const [showNew, setShowNew] = useState(false);
+  const [confirmDeleteCamp, setConfirmDeleteCamp] = useState<Campaign | null>(null);
+  const [deleting, setDeleting] = useState(false);
+  const [deleteError, setDeleteError] = useState('');
   const [joinCode, setJoinCode] = useState(pendingJoinCode);
   const [joinHeroId, setJoinHeroId] = useState(heroes[0]?.id || '');
   const [joinError, setJoinError] = useState('');
@@ -286,15 +293,32 @@ export function Dashboard({
                     </span>
                   </div>
 
-                  <button
-                    type="button"
-                    onClick={(e) => copyInvite(e, camp)}
-                    className="inline-flex items-center gap-1 rounded-lg border border-white/15 bg-black/50 px-2.5 py-1 text-[11px] font-medium text-parchment-200 backdrop-blur-sm hover:border-gold-400/60 hover:text-gold-300"
-                    title="Copy invite link"
-                  >
-                    {copiedId === camp.id ? <Check size={12} className="text-emerald-500" /> : <Copy size={12} />}
-                    {copiedId === camp.id ? 'Copied' : 'Invite'}
-                  </button>
+                  <div className="flex items-center gap-1.5">
+                    <button
+                      type="button"
+                      onClick={(e) => copyInvite(e, camp)}
+                      className="inline-flex items-center gap-1 rounded-[2px] border border-white/15 bg-black/55 px-2.5 py-1 text-[11px] font-medium text-parchment-200 backdrop-blur-sm hover:border-gold-400/60 hover:text-gold-300"
+                      title="Copy invite link"
+                    >
+                      {copiedId === camp.id ? <Check size={12} className="text-emerald-500" /> : <Copy size={12} />}
+                      {copiedId === camp.id ? 'Copied' : 'Invite'}
+                    </button>
+                    {camp.ownerId === playerId && (
+                      <button
+                        type="button"
+                        onClick={(e) => {
+                          e.stopPropagation();
+                          setDeleteError('');
+                          setConfirmDeleteCamp(camp);
+                        }}
+                        className="inline-flex items-center justify-center rounded-[2px] border border-rose-500/40 bg-black/55 p-1.5 text-parchment-300 backdrop-blur-sm hover:border-rose-400 hover:bg-burgundy-600/80 hover:text-parchment-50"
+                        title="Delete campaign"
+                        aria-label={`Delete ${camp.title}`}
+                      >
+                        <Trash2 size={12} />
+                      </button>
+                    )}
+                  </div>
                 </div>
 
                 {/* Bottom metadata */}
@@ -571,6 +595,78 @@ export function Dashboard({
               </button>
             </div>
           </form>
+        </div>
+      )}
+      {/* Delete Campaign Confirmation Modal */}
+      {confirmDeleteCamp && (
+        <div
+          className="fixed inset-0 z-50 flex items-center justify-center bg-black/80 p-4 backdrop-blur-sm"
+          role="dialog"
+          aria-modal="true"
+          aria-labelledby="delete-campaign-title"
+          onClick={() => !deleting && setConfirmDeleteCamp(null)}
+        >
+          <div
+            className="panel-bevel w-full max-w-md p-6"
+            onClick={(e) => e.stopPropagation()}
+          >
+            <div className="mb-3 flex items-start justify-between gap-3">
+              <div>
+                <h2 id="delete-campaign-title" className="text-lg font-semibold text-parchment-50">
+                  Delete Campaign?
+                </h2>
+                <p className="mt-1 font-prose text-sm text-parchment-300">
+                  This permanently erases <strong className="text-parchment-50">{confirmDeleteCamp.title}</strong> along with its feed history, journal entries, and party membership.
+                </p>
+              </div>
+              <button
+                type="button"
+                disabled={deleting}
+                onClick={() => setConfirmDeleteCamp(null)}
+                className="rounded-[2px] p-1.5 text-parchment-400 hover:bg-burgundy-850"
+                aria-label="Close delete confirmation"
+              >
+                <X size={16} />
+              </button>
+            </div>
+
+            {deleteError && (
+              <div className="mb-3 rounded-[2px] border border-rose-500/45 bg-burgundy-600/20 px-3 py-2 text-xs text-rose-300">
+                {deleteError}
+              </div>
+            )}
+
+            <div className="mt-5 flex justify-end gap-2 border-t border-parchment-100/15 pt-4">
+              <button
+                type="button"
+                disabled={deleting}
+                onClick={() => setConfirmDeleteCamp(null)}
+                className="btn-tactile border border-parchment-100/20 bg-burgundy-850 px-4 py-2 text-xs font-semibold text-parchment-200 hover:text-parchment-50"
+              >
+                Cancel
+              </button>
+              <button
+                type="button"
+                disabled={deleting}
+                onClick={async () => {
+                  setDeleting(true);
+                  setDeleteError('');
+                  try {
+                    await onDeleteCampaign(confirmDeleteCamp.id);
+                    setConfirmDeleteCamp(null);
+                  } catch (err) {
+                    setDeleteError(err instanceof Error ? err.message : 'Failed to delete campaign.');
+                  } finally {
+                    setDeleting(false);
+                  }
+                }}
+                className="btn-tactile inline-flex items-center gap-1.5 border border-rose-400/50 bg-burgundy-600 px-4 py-2 text-xs font-semibold text-parchment-50 hover:bg-burgundy-500 disabled:opacity-60"
+              >
+                <Trash2 size={13} />
+                {deleting ? 'Deleting...' : 'Delete Permanently'}
+              </button>
+            </div>
+          </div>
         </div>
       )}
     </div>

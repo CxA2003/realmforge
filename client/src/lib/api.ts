@@ -198,14 +198,25 @@ export const api = {
       body: JSON.stringify(patch),
     }),
 
-  sendAction: (campaignId: string, text: string, chatOnly = false, imageUrl?: string) =>
-    request<{ playerMessage: FeedMessage; dmMessage?: FeedMessage; campaign: Campaign }>(
-      `/api/campaigns/${campaignId}/action`,
-      {
-        method: 'POST',
-        body: JSON.stringify({ text, chatOnly, imageUrl }),
-      },
-    ),
+  deleteCampaign: (id: string) =>
+    request<{ ok: boolean; id: string }>(`/api/campaigns/${id}`, { method: 'DELETE' }),
+
+  sendAction: (
+    campaignId: string,
+    text: string,
+    chatOnly = false,
+    imageUrl?: string,
+    speakAs?: { name: string; title?: string; role?: 'npc' | 'dm' },
+  ) =>
+    request<{
+      playerMessage: FeedMessage;
+      dmMessage?: FeedMessage;
+      npcMessages?: FeedMessage[];
+      campaign: Campaign;
+    }>(`/api/campaigns/${campaignId}/action`, {
+      method: 'POST',
+      body: JSON.stringify({ text, chatOnly, imageUrl, speakAs }),
+    }),
 
   rollDice: (
     campaignId: string,
@@ -217,9 +228,19 @@ export const api = {
       dc?: number;
       advantage?: boolean;
       disadvantage?: boolean;
+      sourceMessageId?: string;
+      checkIndex?: number;
+      reason?: string;
+      triggerDm?: boolean;
     },
   ) =>
-    request<{ message: FeedMessage; roll: DiceRollResult }>(`/api/campaigns/${campaignId}/roll`, {
+    request<{
+      message: FeedMessage;
+      roll: DiceRollResult;
+      dmMessage?: FeedMessage;
+      npcMessages?: FeedMessage[];
+      campaign?: Campaign;
+    }>(`/api/campaigns/${campaignId}/roll`, {
       method: 'POST',
       body: JSON.stringify(payload),
     }),

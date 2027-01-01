@@ -14,11 +14,24 @@ export interface ByokConfig {
   model?: string;
 }
 
+export interface DmRollContext {
+  actor: string;
+  label: string;
+  notation: string;
+  total: number;
+  naturalRoll?: number;
+  modifier: number;
+  dc?: number;
+  outcome: 'critical_success' | 'critical_failure' | 'success' | 'failure' | 'rolled';
+  reason?: string;
+}
+
 export interface DmNarrateContext {
   campaign: Campaign;
   party: Character[];
   recentMessages: FeedMessage[];
   notes?: CampaignNote[];
+  rollContext?: DmRollContext;
   playerAction: string;
   playerName: string;
   characterName?: string;
@@ -108,6 +121,32 @@ function stripThinkingAndFences(raw: string): string {
     .trim();
 }
 
+function sanitizeNpcMessages(raw: unknown): Array<{ speaker: string; title?: string; content: string }> | undefined {
+  if (!Array.isArray(raw)) return undefined;
+  const out: Array<{ speaker: string; title?: string; content: string }> = [];
+  for (const item of raw) {
+    if (!item || typeof item !== 'object') continue;
+    const obj = item as Record<string, unknown>;
+    const speaker = typeof obj.speaker === 'string' ? obj.speaker.trim().slice(0, 48) : '';
+    const content = typeof obj.content === 'string' ? obj.content.trim().slice(0, 800) : '';
+    const title = typeof obj.title === 'string' && obj.title.trim() ? obj.title.trim().slice(0, 40) : undefined;
+    if (speaker && content) {
+      out.push(title ? { speaker, title, content } : { speaker, content });
+    }
+    if (out.length >= 3) break;
+  }
+  return out.length > 0 ? out : undefined;
+}
+
+function sanitizeSuggestedActions(raw: unknown): string[] | undefined {
+  if (!Array.isArray(raw)) return undefined;
+  const out = raw
+    .map((x) => (typeof x === 'string' ? x.trim().slice(0, 120) : ''))
+    .filter((x) => x.length > 0)
+    .slice(0, 3);
+  return out.length > 0 ? out : undefined;
+}
+
 function parseDmJson(raw: string): DmStructuredResponse {
   const cleaned = stripThinkingAndFences(raw);
   const first = cleaned.indexOf('{');
@@ -116,7 +155,11 @@ function parseDmJson(raw: string): DmStructuredResponse {
     try {
       const parsed = JSON.parse(cleaned.slice(first, last + 1)) as DmStructuredResponse;
       if (typeof parsed.narration === 'string' && parsed.narration.trim().length > 0) {
-        return parsed;
+        return {
+          ...parsed,
+          npcMessages: sanitizeNpcMessages(parsed.npcMessages),
+          suggestedActions: sanitizeSuggestedActions(parsed.suggestedActions),
+        };
       }
     } catch {
       // fall through
@@ -133,16 +176,167 @@ function buildSystemPrompt(): string {
   return [
     'You are the Dungeon Master of RealmForge, an atmospheric D&D 5e virtual tabletop.',
     'A deterministic code engine already handles dice math, HP, AC, spells, and map movement — NEVER invent fake HP numbers or claim unrolled dice results.',
-    'Write vivid, concise fantasy narration (2–4 punchy sentences), voice NPCs distinctly, and end with an engaging choice or tension hook.',
+    'Write vivid, concise fantasy narration (2–4 punchy sentences). Whenever an NPC speaks directly, place their spoken lines inside "npcMessages" with their exact name and optional role title.',
+    'ALWAYS include EXACTLY 3 concise, distinct, scene-specific entries in "suggestedActions" that explicitly consider the current party members (names, classes, skills, spells, or conditions).',
+    'When resolving a rolled dice check (rollContext / [DICE CHECK RESOLVED]), reward success/Nat 20 with concrete progress and impose real stakes on failure/Nat 1. Never narrate success on a failed roll and never re-ask the exact same check.',
     'Respond STRICTLY with JSON (no markdown fences, no reasoning tags):',
-    '{ "narration": string, "sceneTitle"?: string, "requestedChecks"?: [{ "skill": SkillKey, "dc": number, "reason": string }], "startCombat"?: { "biome"?: "dungeon|forest|tavern|crypt|ruins|cavern", "title"?: string, "enemies": [{ "name"?: string, "type": "goblin|skeleton|bandit|orc|dire_wolf|cult_fanatic|owlbear|shadow_drake", "count"?: number }] }, "worldSummaryUpdate"?: string, "journalUpdates"?: [{ "action": "create|append|resolve", "category": "quest|npc|location|clue|faction|lore", "title": string, "content": string, "tags"?: string[] }], "lootOrXp"?: { "xp"?: number, "gold"?: number, "items"?: [{ "name": string, "qty"?: number, "notes"?: string }] } }',
+    '{ "narration": string, "npcMessages"?: [{ "speaker": string, "title"?: string, "content": string }], "suggestedActions": [string, string, string], "sceneTitle"?: string, "requestedChecks"?: [{ "skill": SkillKey, "dc": number, "reason": string }], "startCombat"?: { "biome"?: "dungeon|forest|tavern|crypt|ruins|cavern", "title"?: string, "enemies": [{ "name"?: string, "type": "goblin|skeleton|bandit|orc|dire_wolf|cult_fanatic|owlbear|shadow_drake", "count"?: number }] }, "worldSummaryUpdate"?: string, "journalUpdates"?: [{ "action": "create|append|resolve", "category": "quest|npc|location|clue|faction|lore", "title": string, "content": string, "tags"?: string[] }], "lootOrXp"?: { "xp"?: number, "gold"?: number, "items"?: [{ "name": string, "qty"?: number, "notes"?: string }] } }',
   ].join('\n');
+}
+
+export function buildPartyAwareSuggestions(
+  party: Array<{ name: string; classId?: string; skills?: string[]; spells?: string[] }>,
+  scene: string,
+  hint: 'combat' | 'npc' | 'clue' | 'danger' | 'general' = 'general',
+): string[] {
+  const lead = party[0]?.name || 'You';
+  const ally = party[1]?.name;
+  const leadClass = party[0]?.classId || 'adventurer';
+  const allyClass = party[1]?.classId;
+  const shortScene = scene.split('—')[0].trim() || scene;
+
+  if (hint === 'combat') {
+    return [
+      `${lead} charges the nearest foe and presses the attack`,
+      ally
+        ? `Coordinate with ${ally} (${allyClass || 'ally'}) to flank the enemy`
+        : `${lead} takes cover and prepares a defensive counterstrike`,
+      `Call out for terms while holding ground inside ${shortScene}`,
+    ];
+  }
+  if (hint === 'npc') {
+    return [
+      `${lead} presses the speaker for names, motives, and proof`,
+      ally
+        ? `Signal ${ally} to watch the speaker's hands and exits`
+        : `Read the speaker's tone carefully for hidden deceit`,
+      `Offer a guarded bargain tied to ${shortScene}`,
+    ];
+  }
+  if (hint === 'clue') {
+    return [
+      `${lead} follows the newly uncovered lead deeper inside ${shortScene}`,
+      ally
+        ? `Have ${ally} keep watch while ${lead} inspects the markings`
+        : `Use ${leadClass} instincts to test the mechanism safely`,
+      `Record the detail and question anyone who knows ${shortScene}`,
+    ];
+  }
+  if (hint === 'danger') {
+    return [
+      `${lead} backs into cover and readies a weapon against the threat`,
+      ally
+        ? `Whisper to ${ally} to circle left before they close in`
+        : `Create a quick distraction to slip past the danger`,
+      `Challenge whatever stalks ${shortScene} to show itself`,
+    ];
+  }
+  return [
+    `${lead} scans ${shortScene} for hidden doors, tracks, or traps`,
+    ally
+      ? `Have ${ally} (${allyClass || 'ally'}) speak up and draw out witnesses`
+      : `Step forward and call out calmly into ${shortScene}`,
+    `Quietly reposition with ${leadClass} caution before committing`,
+  ];
 }
 
 function buildLocalFallbackNarration(ctx: DmNarrateContext): DmStructuredResponse {
   const action = ctx.playerAction.toLowerCase();
   const actor = ctx.characterName || ctx.playerName;
   const scene = ctx.campaign.currentScene;
+  const partyMeta = ctx.party.map((c) => ({
+    name: c.name,
+    classId: c.classId,
+    skills: c.skillProficiencies,
+    spells: c.spells.slice(0, 4).map((s) => s.name),
+  }));
+
+  // Direct dice outcome reaction — never ignore rolls and never re-request the same check
+  if (ctx.rollContext) {
+    const r = ctx.rollContext;
+    const rollLabel = r.label || r.notation;
+    if (r.outcome === 'critical_success') {
+      return {
+        narration: `A flawless stroke of fortune! ${r.actor}'s ${rollLabel} (nat 20, total ${r.total}) pierces every shadow in ${scene}. You spot a concealed latch etched with a crimson seal, hear two whispering guards just beyond the arch, and uncover a tucked coin pouch waiting for the taking.`,
+        lootOrXp: { xp: 75, gold: 15 },
+        journalUpdates: [
+          {
+            action: 'create',
+            category: 'clue',
+            title: `Hidden Latch at ${scene}`,
+            content: `${r.actor} rolled a Natural 20 on ${rollLabel} (${r.total}), spotting a concealed latch with a crimson seal, two whispering guards beyond the arch, and a stashed pouch.`,
+            tags: ['nat20', 'clue', 'secret'],
+          },
+        ],
+        suggestedActions: buildPartyAwareSuggestions(partyMeta, scene, 'clue'),
+        provider: 'local-fallback',
+        model: 'realmforge-local-dm-v1',
+      };
+    }
+    if (r.outcome === 'success') {
+      return {
+        narration: `${r.actor}'s ${rollLabel} (${r.total}${r.dc !== undefined ? ` vs DC ${r.dc}` : ''}) pays off cleanly. Through the gloom of ${scene}, you catch the glint of fresh bootprints leading toward a cracked side door — and the faint silhouette of a cloaked watcher watching from the upper gallery.`,
+        npcMessages: [
+          {
+            speaker: 'Vespera Vance',
+            title: 'Cloaked Watcher',
+            content: '"Sharp eyes for someone still breathing in these halls. Come closer — if you dare hear who sent me."',
+          },
+        ],
+        journalUpdates: [
+          {
+            action: 'create',
+            category: 'clue',
+            title: `Watcher's Gallery at ${scene}`,
+            content: `${r.actor} succeeded on ${rollLabel} (${r.total}), spotting fresh bootprints toward a side door and a cloaked watcher calling out from above.`,
+            tags: ['clue', 'watcher'],
+          },
+        ],
+        suggestedActions: buildPartyAwareSuggestions(partyMeta, scene, 'npc'),
+        provider: 'local-fallback',
+        model: 'realmforge-local-dm-v1',
+      };
+    }
+    if (r.outcome === 'critical_failure') {
+      const canAmbush = !ctx.campaign.combat?.active;
+      return {
+        narration: `Disaster! ${r.actor}'s ${rollLabel} (nat 1, total ${r.total}) kicks loose a brittle flagstone that cracks through ${scene} like a bell. Hidden watchers spring straight from the shadows with blades drawn — prepare to fight!`,
+        ...(canAmbush
+          ? {
+              startCombat: {
+                biome: ctx.campaign.battleMap.biome || 'dungeon',
+                title: `Sprung Ambush at ${scene}`,
+                enemies: [{ name: 'Shadow Lookout', type: 'goblin', count: 2 }],
+              },
+            }
+          : {}),
+        suggestedActions: buildPartyAwareSuggestions(partyMeta, scene, canAmbush ? 'combat' : 'danger'),
+        provider: 'local-fallback',
+        model: 'realmforge-local-dm-v1',
+      };
+    }
+    if (r.outcome === 'failure') {
+      return {
+        narration: `${r.actor}'s ${rollLabel} (${r.total}${r.dc !== undefined ? ` vs DC ${r.dc}` : ''}) comes up short. Flickering lantern smoke blurs the edges of ${scene}, and a floorboard groans sharply underfoot. Somewhere ahead, hurried footsteps halt and a muffled voice calls out into the dark.`,
+        npcMessages: [
+          {
+            speaker: 'Unseen Sentinel',
+            title: 'Voice in the Dark',
+            content: '"Who slips past the threshold without the chime? Show your hands before steel answers!"',
+          },
+        ],
+        suggestedActions: buildPartyAwareSuggestions(partyMeta, scene, 'danger'),
+        provider: 'local-fallback',
+        model: 'realmforge-local-dm-v1',
+      };
+    }
+    return {
+      narration: `${r.actor}'s ${rollLabel} lands at ${r.total}. The echoing clatter settles across ${scene} as watchful eyes shift toward your party, waiting to see what you do next.`,
+      suggestedActions: buildPartyAwareSuggestions(partyMeta, scene, 'general'),
+      provider: 'local-fallback',
+      model: 'realmforge-local-dm-v1',
+    };
+  }
 
   if (
     !ctx.campaign.combat?.active &&
@@ -196,6 +390,7 @@ function buildLocalFallbackNarration(ctx: DmNarrateContext): DmStructuredRespons
           tags: [enemyType, biome, 'combat'],
         },
       ],
+      suggestedActions: buildPartyAwareSuggestions(partyMeta, enemyTitle, 'combat'),
       provider: 'local-fallback',
       model: 'realmforge-local-dm-v1',
     };
@@ -205,37 +400,59 @@ function buildLocalFallbackNarration(ctx: DmNarrateContext): DmStructuredRespons
   let dc = 12;
   let reason = 'Notice hidden movement or clues';
   let narration = `As ${actor} acts within ${scene}, lanterns sway across weathered reliefs and the air thickens with suspense. Distant echoes answer your step — something watches from just beyond the torchlight. How does the party proceed?`;
+  let npcMessages: Array<{ speaker: string; title?: string; content: string }> | undefined;
+  let hint: 'combat' | 'npc' | 'clue' | 'danger' | 'general' = 'general';
 
   if (/\b(search|inspect|examine|clue|trap|door|lock|read|symbol|desk|chest)\b/.test(action)) {
     skill = 'investigation';
     dc = 13;
     reason = 'Uncover hidden mechanisms or secrets';
     narration = `${actor} kneels beside the soot-stained stonework of ${scene}, tracing hairline seams etched into the grain. A faint draft slips through a hairline crack, carrying the metallic tang of old wards.`;
+    hint = 'clue';
   } else if (/\b(sneak|hide|stealth|quiet|shadow|creep|tiptoe)\b/.test(action)) {
     skill = 'stealth';
     dc = 14;
     reason = 'Slip unseen past watchful eyes';
-    narration = `${actor} folds into the deep indigo shadows lining ${scene}. Footsteps hush to the rhythm of dripping water while silhouettes pass only paces away.`;
+    narration = `${actor} folds into the deep oxblood shadows lining ${scene}. Footsteps hush to the rhythm of dripping water while silhouettes pass only paces away.`;
+    hint = 'danger';
   } else if (/\b(talk|persuade|convince|bargain|ask|speak|diploma|greet|negotiate)\b/.test(action)) {
     skill = 'persuasion';
     dc = 12;
     reason = 'Sway the wary figure before you';
-    narration = `A hooded figure narrows pale eyes as ${actor} speaks. "Bold words for travelers so far from sunlit roads," they murmur, fingers resting loosely on a brass signet. "State your price — or your proof."`;
+    narration = `A hooded informant near the pillar pauses as ${actor} speaks, resting two fingers on a tarnished brass signet.`;
+    npcMessages = [
+      {
+        speaker: 'Vespera Vance',
+        title: 'Hooded Informant',
+        content: '"Bold words for travelers so far from sunlit roads. State your price — or show me proof you can be trusted."',
+      },
+    ];
+    hint = 'npc';
   } else if (/\b(intimidate|threaten|glare|roar|demand)\b/.test(action)) {
     skill = 'intimidation';
     dc = 13;
     reason = 'Force a fearful concession';
     narration = `${actor}'s gaze locks onto the room, drawing every whispered conversation to a dead stop. Chairs creak backward as hesitant hands inch away from dagger hilts.`;
+    npcMessages = [
+      {
+        speaker: 'Alder Garrick',
+        title: 'Shaken Watchman',
+        content: '"Easy now! Put that iron down — I only follow the seal on the door, same as the rest."',
+      },
+    ];
+    hint = 'npc';
   } else if (/\b(magic|arcane|spell|rune|glow|scroll|sense)\b/.test(action)) {
     skill = 'arcana';
     dc = 13;
     reason = 'Decipher the lingering enchantment';
     narration = `Silver filaments pulse beneath the dust as ${actor} attunes to the room. The runes resonate with a broken oath bound long before the citadel fell.`;
+    hint = 'clue';
   } else if (/\b(climb|jump|lift|force|push|break|door|run)\b/.test(action)) {
     skill = 'athletics';
     dc = 13;
     reason = 'Overcome the physical obstacle';
     narration = `${actor} braces against slick stone and rusted iron. Dust cascades from the arch above as the barrier groans under steady strain.`;
+    hint = 'general';
   } else if (/\b(loot|treasure|coin|gold|reward|chest|take)\b/.test(action)) {
     return {
       narration: `${actor} pries open the iron-banded coffer tucked behind a loose flagstone. Inside glints tarnished coin and a neatly corked crimson vial still warm to the touch.`,
@@ -253,6 +470,7 @@ function buildLocalFallbackNarration(ctx: DmNarrateContext): DmStructuredRespons
           tags: ['loot', 'coffer', 'potion'],
         },
       ],
+      suggestedActions: buildPartyAwareSuggestions(partyMeta, scene, 'clue'),
       provider: 'local-fallback',
       model: 'realmforge-local-dm-v1',
     };
@@ -264,7 +482,7 @@ function buildLocalFallbackNarration(ctx: DmNarrateContext): DmStructuredRespons
           {
             action: 'create' as const,
             category: 'npc' as const,
-            title: 'Hooded Informant',
+            title: 'Vespera Vance',
             content: `Encountered at ${scene}; wears a brass signet and offered guarded terms after ${actor} spoke.`,
             tags: ['npc', 'informant', 'signet'],
           },
@@ -283,8 +501,10 @@ function buildLocalFallbackNarration(ctx: DmNarrateContext): DmStructuredRespons
 
   return {
     narration,
+    npcMessages,
     requestedChecks: [{ skill, dc, reason, targetCharacterName: actor }],
     journalUpdates,
+    suggestedActions: buildPartyAwareSuggestions(partyMeta, scene, hint),
     provider: 'local-fallback',
     model: 'realmforge-local-dm-v1',
   };
@@ -386,6 +606,8 @@ export async function narrateWithDm(ctx: DmNarrateContext): Promise<DmStructured
             maxHp: c.maxHp,
             ac: c.armorClass,
             conditions: c.conditions,
+            skills: c.skillProficiencies,
+            spells: c.spells.slice(0, 6).map((s) => s.name),
           })),
           combatActive: Boolean(ctx.campaign.combat?.active),
           combatants: ctx.campaign.combat?.combatants.map((c) => ({
@@ -409,17 +631,30 @@ export async function narrateWithDm(ctx: DmNarrateContext): Promise<DmStructured
             bodyMd: n.bodyMd,
           })),
           knownNoteTitles: knownTitles,
+          rollContext: ctx.rollContext,
           playerAction: ctx.playerAction,
           playerName: ctx.playerName,
           characterName: ctx.characterName,
         }),
-        signal: AbortSignal.timeout(30000),
+        signal: AbortSignal.timeout(55000),
       });
       if (resp.ok) {
-        return (await resp.json()) as DmStructuredResponse;
+        const raw = (await resp.json()) as DmStructuredResponse;
+        return {
+          ...raw,
+          npcMessages: sanitizeNpcMessages(raw.npcMessages),
+          suggestedActions: sanitizeSuggestedActions(raw.suggestedActions),
+        };
       }
-    } catch {
-      // fall through
+      const errBody = await resp.text().catch(() => '');
+      console.warn(
+        `[DM] Worker narrate failed (${resp.status}): ${errBody.slice(0, 200)}`,
+      );
+    } catch (err) {
+      console.warn(
+        '[DM] Worker narrate threw:',
+        err instanceof Error ? err.message : String(err),
+      );
     }
   }
 

@@ -453,8 +453,16 @@ export interface RequestedCheck {
   targetCharacterName?: string;
 }
 
+export interface NpcDialogueMessage {
+  speaker: string;
+  title?: string;
+  content: string;
+}
+
 export interface DmStructuredResponse {
   narration: string;
+  npcMessages?: NpcDialogueMessage[];
+  suggestedActions?: string[];
   sceneTitle?: string;
   requestedChecks?: RequestedCheck[];
   startCombat?: {
@@ -491,12 +499,14 @@ export interface FeedMessage {
   campaignId: string;
   kind: FeedMessageKind;
   senderName: string;
-  senderRole: 'dm' | 'player' | 'system';
+  senderRole: 'dm' | 'npc' | 'player' | 'system';
+  speakerTitle?: string;
   characterId?: string;
   content: string;
   imageUrl?: string;
   roll?: DiceRollResult;
   requestedChecks?: RequestedCheck[];
+  suggestedActions?: string[];
   metadata?: Record<string, unknown>;
   createdAt: string;
 }

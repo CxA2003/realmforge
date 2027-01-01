@@ -9,6 +9,18 @@ export interface Env {
   FALLBACK_OPENAI_MODEL?: string;
 }
 
+interface DmRollContext {
+  actor: string;
+  label: string;
+  notation: string;
+  total: number;
+  naturalRoll?: number;
+  modifier: number;
+  dc?: number;
+  outcome: 'critical_success' | 'critical_failure' | 'success' | 'failure' | 'rolled';
+  reason?: string;
+}
+
 interface DmNarrateBody {
   campaignTitle: string;
   setting: string;
@@ -24,12 +36,15 @@ interface DmNarrateBody {
     maxHp: number;
     ac: number;
     conditions: string[];
+    skills?: string[];
+    spells?: string[];
   }>;
   combatActive: boolean;
   combatants?: Array<{ name: string; kind: string; hp: number; maxHp: number; ac: number; alive: boolean }>;
   recentMessages: Array<{ senderName: string; kind: string; content: string }>;
   relevantNotes?: Array<{ id: string; category: string; title: string; status: string; bodyMd: string }>;
   knownNoteTitles?: Array<{ id: string; title: string; category: string }>;
+  rollContext?: DmRollContext;
   playerAction: string;
   playerName: string;
   characterName?: string;
@@ -67,15 +82,47 @@ function stripThinkingAndFences(raw: string): string {
     .trim();
 }
 
+function sanitizeNpcMessages(raw: unknown): Array<{ speaker: string; title?: string; content: string }> | undefined {
+  if (!Array.isArray(raw)) return undefined;
+  const out: Array<{ speaker: string; title?: string; content: string }> = [];
+  for (const item of raw) {
+    if (!item || typeof item !== 'object') continue;
+    const obj = item as Record<string, unknown>;
+    const speaker = typeof obj.speaker === 'string' ? obj.speaker.trim().slice(0, 48) : '';
+    const content = typeof obj.content === 'string' ? obj.content.trim().slice(0, 800) : '';
+    const title = typeof obj.title === 'string' && obj.title.trim() ? obj.title.trim().slice(0, 40) : undefined;
+    if (speaker && content) {
+      out.push(title ? { speaker, title, content } : { speaker, content });
+    }
+    if (out.length >= 3) break;
+  }
+  return out.length > 0 ? out : undefined;
+}
+
+function sanitizeSuggestedActions(raw: unknown): string[] | undefined {
+  if (!Array.isArray(raw)) return undefined;
+  const out = raw
+    .map((x) => (typeof x === 'string' ? x.trim().slice(0, 120) : ''))
+    .filter((x) => x.length > 0)
+    .slice(0, 3);
+  return out.length > 0 ? out : undefined;
+}
+
 function parseDmResponse(rawText: string): Record<string, unknown> {
   const cleaned = stripThinkingAndFences(rawText);
   const firstBrace = cleaned.indexOf('{');
   const lastBrace = cleaned.lastIndexOf('}');
   if (firstBrace !== -1 && lastBrace > firstBrace) {
     try {
-      const parsed = JSON.parse(cleaned.slice(firstBrace, lastBrace + 1));
+      const parsed = JSON.parse(cleaned.slice(firstBrace, lastBrace + 1)) as Record<string, unknown>;
       if (parsed && typeof parsed.narration === 'string' && parsed.narration.trim().length > 0) {
-        return parsed;
+        const npcMessages = sanitizeNpcMessages(parsed.npcMessages);
+        const suggestedActions = sanitizeSuggestedActions(parsed.suggestedActions);
+        return {
+          ...parsed,
+          ...(npcMessages ? { npcMessages } : { npcMessages: undefined }),
+          ...(suggestedActions ? { suggestedActions } : { suggestedActions: undefined }),
+        };
       }
     } catch {
       // fall through to partial JSON extraction
@@ -84,13 +131,34 @@ function parseDmResponse(rawText: string): Record<string, unknown> {
   // Recover cleanly from truncated JSON so raw braces never leak into narration
   const narMatch = /"narration"\s*:\s*"((?:[^"\\]|\\.)*)"/.exec(cleaned);
   if (narMatch?.[1]) {
+    let narration = '';
     try {
-      const narration = JSON.parse(`"${narMatch[1]}"`);
-      if (typeof narration === 'string' && narration.trim()) {
-        return { narration };
-      }
+      const parsedNar = JSON.parse(`"${narMatch[1]}"`);
+      if (typeof parsedNar === 'string') narration = parsedNar;
     } catch {
-      return { narration: narMatch[1].replace(/\\"/g, '"').replace(/\\n/g, '\n') };
+      narration = narMatch[1].replace(/\\"/g, '"').replace(/\\n/g, '\n');
+    }
+    if (narration.trim()) {
+      const out: Record<string, unknown> = { narration };
+      const sugMatch = /"suggestedActions"\s*:\s*(\[[\s\S]*?\])/.exec(cleaned);
+      if (sugMatch?.[1]) {
+        try {
+          const sa = sanitizeSuggestedActions(JSON.parse(sugMatch[1]));
+          if (sa) out.suggestedActions = sa;
+        } catch {
+          // ignore partial suggestedActions
+        }
+      }
+      const npcMatch = /"npcMessages"\s*:\s*(\[[\s\S]*?\])/.exec(cleaned);
+      if (npcMatch?.[1]) {
+        try {
+          const npcs = sanitizeNpcMessages(JSON.parse(npcMatch[1]));
+          if (npcs) out.npcMessages = npcs;
+        } catch {
+          // ignore partial npcMessages
+        }
+      }
+      return out;
     }
   }
   return {
@@ -103,11 +171,13 @@ function parseDmResponse(rawText: string): Record<string, unknown> {
 function buildDmSystemPrompt(): string {
   return [
     'You are the Dungeon Master of RealmForge, an atmospheric D&D 5e virtual tabletop.',
-    'A deterministic code engine already handles dice math, HP, AC, spells, and tactical map rules — NEVER invent fake HP numbers or claim dice results that were not rolled.',
-    'Write vivid, concise fantasy narration (2–4 punchy sentences), voice NPCs distinctly, and end with a compelling hook or clear choice.',
+    'A deterministic code engine already handles dice math, HP, AC, spells, and tactical map rules — NEVER invent fake HP numbers or claim unrolled dice results.',
+    'Write vivid, concise fantasy narration (2–4 punchy sentences). Whenever an NPC or other character speaks directly, put their spoken lines inside "npcMessages" with their exact name and optional role title — keep environmental/action description in "narration".',
     'Respond STRICTLY with a single JSON object (no markdown fences, no reasoning tags) matching:',
     '{',
     '  "narration": "string",',
+    '  "npcMessages": [{ "speaker": "NPC Name", "title": "optional short role", "content": "Direct spoken dialogue" }],',
+    '  "suggestedActions": ["Action 1 tailored to party & scene", "Action 2 tailored to party & scene", "Action 3 tailored to party & scene"],',
     '  "sceneTitle": "optional short location title",',
     '  "requestedChecks": [{ "skill": "perception|stealth|persuasion|investigation|arcana|athletics|insight|intimidation|deception|survival|acrobatics|history|religion|nature|medicine|performance|sleight_of_hand|animal_handling", "dc": 10-20, "reason": "short reason" }],',
     '  "startCombat": { "biome": "dungeon|forest|tavern|crypt|ruins|cavern", "title": "Encounter title", "enemies": [{ "name": "optional", "type": "goblin|skeleton|bandit|orc|dire_wolf|cult_fanatic|owlbear|shadow_drake", "count": 1 }] },',
@@ -115,18 +185,24 @@ function buildDmSystemPrompt(): string {
     '  "journalUpdates": [{ "action": "create|append|resolve", "category": "quest|npc|location|clue|faction|lore", "title": "Exact existing title to update or concise new title", "content": "1-2 sentence factual log", "tags": ["keyword"] }],',
     '  "lootOrXp": { "xp": 0, "gold": 0, "items": [{ "name": "string", "qty": 1, "notes": "optional" }] }',
     '}',
-    'Only include startCombat when violence clearly erupts and combat is not already active. Only include lootOrXp when players earn a clear reward. Only include journalUpdates when a quest, NPC, clue, location, or faction meaningfully changes; reuse exact existing titles from Known Journal Titles to avoid duplicates.',
+    'RULES:',
+    '- ALWAYS provide EXACTLY 3 entries in "suggestedActions": concise (5–14 words), distinct, directly following the latest narration/NPC dialogue, and referencing actual party members (names, classes, skills, spells, or conditions).',
+    '- When a turn includes RESOLVED DICE ROLL / [DICE CHECK RESOLVED], narrate the real consequence immediately: on success or critical_success (Nat 20), reward concretely (reveal hidden clues/passages, sway the NPC, grant loot or tactical advantage; major breakthrough on Nat 20). On failure or critical_failure (Nat 1), impose real stakes (miss the clue, spring a trap, alert enemies, sour an NPC, or trigger combat on severe failure). NEVER narrate success on a failed roll and NEVER immediately re-ask the exact same check.',
+    '- Only include startCombat when violence clearly erupts and combat is not already active. Only include lootOrXp when players earn a clear reward. Only include journalUpdates when a quest, NPC, clue, location, or faction meaningfully changes; reuse exact existing titles from Known Journal Titles to avoid duplicates.',
   ].join('\n');
 }
 
 function buildDmUserPrompt(body: DmNarrateBody): string {
   const partyText = body.party
-    .map(
-      (p) =>
-        `- ${p.name} (${p.race} ${p.classId} Lv${p.level}, HP ${p.hp}/${p.maxHp}, AC ${p.ac}${
-          p.conditions.length ? `, conditions: ${p.conditions.join(', ')}` : ''
-        })`,
-    )
+    .map((p) => {
+      const extras: string[] = [];
+      if (p.conditions.length) extras.push(`conditions: ${p.conditions.join(', ')}`);
+      if (p.skills?.length) extras.push(`skills: ${p.skills.join(', ')}`);
+      if (p.spells?.length) extras.push(`spells: ${p.spells.join(', ')}`);
+      return `- ${p.name} (${p.race} ${p.classId} Lv${p.level}, HP ${p.hp}/${p.maxHp}, AC ${p.ac}${
+        extras.length ? `, ${extras.join('; ')}` : ''
+      })`;
+    })
     .join('\n');
 
   const combatText = body.combatActive && body.combatants?.length
@@ -153,6 +229,25 @@ function buildDmUserPrompt(body: DmNarrateBody): string {
         .join(', ')}`
     : '';
 
+  const outcomeLabel =
+    body.rollContext?.outcome === 'critical_success'
+      ? 'CRITICAL SUCCESS (NAT 20)'
+      : body.rollContext?.outcome === 'critical_failure'
+        ? 'CRITICAL FAILURE (NAT 1)'
+        : body.rollContext?.outcome === 'success'
+          ? 'SUCCESS'
+          : body.rollContext?.outcome === 'failure'
+            ? 'FAILED'
+            : 'ROLLED';
+
+  const rollText = body.rollContext
+    ? `\nRESOLVED DICE ROLL:\n- Actor: ${body.rollContext.actor}\n- Check: ${body.rollContext.label} (${body.rollContext.notation})\n- Result: ${body.rollContext.total}${
+        body.rollContext.naturalRoll !== undefined ? ` (natural ${body.rollContext.naturalRoll}, mod ${body.rollContext.modifier >= 0 ? '+' : ''}${body.rollContext.modifier})` : ''
+      }${body.rollContext.dc !== undefined ? ` vs DC ${body.rollContext.dc}` : ''}\n- Outcome: ${outcomeLabel}${
+        body.rollContext.reason ? `\n- Stakes/Reason: ${body.rollContext.reason}` : ''
+      }\nNarrate the direct outcome of this roll right now and do NOT re-request the same check.`
+    : '';
+
   return [
     `Campaign: ${body.campaignTitle}`,
     `Setting: ${body.setting}`,
@@ -164,6 +259,7 @@ function buildDmUserPrompt(body: DmNarrateBody): string {
     notesText,
     dedupText,
     `Recent Log:\n${recentText || '(none yet)'}`,
+    rollText,
     '',
     `LATEST ACTION from ${body.characterName || body.playerName}: "${body.playerAction}"`,
   ].join('\n');
@@ -371,6 +467,7 @@ async function handleDbRoute(request: Request, env: Env, path: string): Promise<
       return row ? json(JSON.parse(row.data_json)) : json({ error: 'Not found' }, 404);
     }
     if (method === 'DELETE') {
+      await db.prepare('DELETE FROM campaign_notes WHERE campaign_id = ?').bind(id).run();
       await db.prepare('DELETE FROM feed_messages WHERE campaign_id = ?').bind(id).run();
       await db.prepare('DELETE FROM campaign_members WHERE campaign_id = ?').bind(id).run();
       await db.prepare('DELETE FROM campaigns WHERE id = ?').bind(id).run();

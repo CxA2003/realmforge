@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useState } from 'react';
+import { useCallback, useEffect, useRef, useState } from 'react';
 import type {
   AbilityKey,
   AmbientEffect,
@@ -36,6 +36,7 @@ import { AdventureFeed } from './AdventureFeed';
 import { AudioMixer } from './AudioMixer';
 import { BattleMap } from './BattleMap';
 import { CharacterSidebar, type SideTab } from './CharacterSidebar';
+import { DiceRollOverlay, type DiceRollEvent } from './DiceRollOverlay';
 import { JournalView } from './JournalView';
 
 type LayoutPreset = 'classic' | 'tactician' | 'storyteller' | 'flipped';
@@ -103,6 +104,30 @@ export function CampaignTable({
   const [targetedEnemyId, setTargetedEnemyId] = useState<string | null>(null);
   const [copied, setCopied] = useState(false);
   const [mobilePane, setMobilePane] = useState<'feed' | 'map' | 'sheet'>('feed');
+  const [activeDieOverlay, setActiveDieOverlay] = useState<DiceRollEvent | null>(null);
+  const seenRollIdsRef = useRef<Set<string>>(new Set());
+
+  const triggerRollOverlay = useCallback((msg: FeedMessage) => {
+    if (!msg.roll || seenRollIdsRef.current.has(msg.id)) return;
+    seenRollIdsRef.current.add(msg.id);
+    setActiveDieOverlay({
+      id: msg.id,
+      actor: msg.senderName,
+      roll: msg.roll,
+      outcome: typeof msg.metadata?.outcome === 'string' ? msg.metadata.outcome : undefined,
+      dc: typeof msg.metadata?.dc === 'number' ? msg.metadata.dc : undefined,
+    });
+  }, []);
+
+  const mergeMessages = useCallback((prev: FeedMessage[], incoming: Array<FeedMessage | undefined>) => {
+    const next = [...prev];
+    for (const m of incoming) {
+      if (m && !next.some((existing) => existing.id === m.id)) {
+        next.push(m);
+      }
+    }
+    return next;
+  }, []);
 
   const updatePrefs = (patch: Partial<LayoutPrefs>) => {
     setPrefs((prev) => {
@@ -123,6 +148,9 @@ export function CampaignTable({
     try {
       const data = await api.getCampaign(campaignId);
       setCampaign(data.campaign);
+      for (const m of data.messages) {
+        if (m.roll) seenRollIdsRef.current.add(m.id);
+      }
       setMessages(data.messages);
       setNotes(data.notes ?? []);
       setPartyCharacters(data.partyCharacters);
@@ -155,9 +183,15 @@ export function CampaignTable({
         } else if (type === 'feed:message') {
           const msg = payload as FeedMessage;
           setMessages((prev) => (prev.some((m) => m.id === msg.id) ? prev : [...prev, msg]));
-          if (msg.kind === 'dice') audioEngine.playSfx(msg.roll?.isCrit ? 'crit' : 'dice');
-          else if (msg.kind === 'combat') audioEngine.playSfx('hit');
-          else if (msg.metadata?.kind === 'journal') audioEngine.playSfx('quest');
+          if (msg.kind === 'dice') {
+            audioEngine.playSfx(msg.roll?.isCrit ? 'crit' : 'dice');
+            triggerRollOverlay(msg);
+          } else if (msg.kind === 'combat') {
+            audioEngine.playSfx('hit');
+            if (msg.roll) triggerRollOverlay(msg);
+          } else if (msg.metadata?.kind === 'journal') audioEngine.playSfx('quest');
+        } else if (type === 'campaign:deleted') {
+          onBack();
         } else if (type === 'campaign:state') {
           setCampaign(payload as Campaign);
         } else if (type === 'map:updated') {
@@ -176,7 +210,7 @@ export function CampaignTable({
       },
       setWsConnected,
     );
-  }, [campaignId]);
+  }, [campaignId, onBack, triggerRollOverlay]);
 
   const showNotice = (msg: string) => {
     setError(msg);
@@ -189,18 +223,20 @@ export function CampaignTable({
   };
 
   // Actions
-  const handleSendAction = async (text: string, chatOnly: boolean, imageUrl?: string) => {
+  const handleSendAction = async (
+    text: string,
+    chatOnly: boolean,
+    imageUrl?: string,
+    speakAs?: { name: string; title?: string; role?: 'npc' | 'dm' },
+  ) => {
     setSubmitting(true);
     setError('');
     try {
-      const res = await api.sendAction(campaignId, text, chatOnly, imageUrl);
+      const res = await api.sendAction(campaignId, text, chatOnly, imageUrl, speakAs);
       setCampaign(res.campaign);
-      setMessages((prev) => {
-        const next = [...prev];
-        if (!next.some((m) => m.id === res.playerMessage.id)) next.push(res.playerMessage);
-        if (res.dmMessage && !next.some((m) => m.id === res.dmMessage!.id)) next.push(res.dmMessage);
-        return next;
-      });
+      setMessages((prev) =>
+        mergeMessages(prev, [res.playerMessage, res.dmMessage, ...(res.npcMessages ?? [])]),
+      );
       if (res.dmMessage?.metadata?.lootOrXp) void loadCampaign();
     } catch (err) {
       showNotice(err instanceof Error ? err.message : 'Action failed.');
@@ -209,27 +245,76 @@ export function CampaignTable({
     }
   };
 
-  const handleRollSkill = async (skill: SkillKey, dc?: number) => {
+  const handleRollSkill = async (
+    skill: SkillKey,
+    dc?: number,
+    sourceMessageId?: string,
+    checkIndex?: number,
+    reason?: string,
+  ) => {
+    setSubmitting(true);
     try {
-      await api.rollDice(campaignId, { skill, dc });
+      const res = await api.rollDice(campaignId, {
+        skill,
+        dc,
+        sourceMessageId,
+        checkIndex,
+        reason,
+        triggerDm: true,
+      });
+      triggerRollOverlay(res.message);
+      setMessages((prev) =>
+        mergeMessages(prev, [res.message, res.dmMessage, ...(res.npcMessages ?? [])]),
+      );
+      if (res.campaign) setCampaign(res.campaign);
+      if (res.dmMessage?.metadata?.lootOrXp) void loadCampaign();
     } catch (err) {
       showNotice(err instanceof Error ? err.message : 'Roll failed.');
+    } finally {
+      setSubmitting(false);
     }
   };
 
   const handleRollSave = async (ability: AbilityKey) => {
+    setSubmitting(true);
     try {
-      await api.rollDice(campaignId, { ability });
+      const res = await api.rollDice(campaignId, { ability, triggerDm: true });
+      triggerRollOverlay(res.message);
+      setMessages((prev) =>
+        mergeMessages(prev, [res.message, res.dmMessage, ...(res.npcMessages ?? [])]),
+      );
+      if (res.campaign) setCampaign(res.campaign);
     } catch (err) {
       showNotice(err instanceof Error ? err.message : 'Save roll failed.');
+    } finally {
+      setSubmitting(false);
     }
   };
 
-  const handleQuickRoll = async (notation: string, advantage = false, disadvantage = false, label?: string) => {
+  const handleQuickRoll = async (
+    notation: string,
+    advantage = false,
+    disadvantage = false,
+    label?: string,
+  ) => {
+    setSubmitting(true);
     try {
-      await api.rollDice(campaignId, { notation, advantage, disadvantage, label: label || `${notation} Roll` });
+      const res = await api.rollDice(campaignId, {
+        notation,
+        advantage,
+        disadvantage,
+        label: label || `${notation} Roll`,
+        triggerDm: true,
+      });
+      triggerRollOverlay(res.message);
+      setMessages((prev) =>
+        mergeMessages(prev, [res.message, res.dmMessage, ...(res.npcMessages ?? [])]),
+      );
+      if (res.campaign) setCampaign(res.campaign);
     } catch (err) {
       showNotice(err instanceof Error ? err.message : 'Roll failed.');
+    } finally {
+      setSubmitting(false);
     }
   };
 
@@ -410,6 +495,8 @@ export function CampaignTable({
     <div className="flex min-h-0 flex-1 flex-col gap-2">
       <AdventureFeed
         messages={messages}
+        partyCharacters={partyCharacters}
+        isOwner={campaign.ownerId === session.id}
         dmTyping={dmTyping}
         submitting={submitting}
         fontSize={prefs.fontSize}
@@ -747,6 +834,11 @@ export function CampaignTable({
       </div>
 
       {/* Modals */}
+      <DiceRollOverlay
+        rollEvent={activeDieOverlay}
+        onDismiss={() => setActiveDieOverlay(null)}
+      />
+
       {showAudio && (
         <AudioMixer
           onClose={() => setShowAudio(false)}

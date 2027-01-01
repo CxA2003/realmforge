@@ -80,6 +80,15 @@ export function App() {
     setHeroes((prev) => prev.filter((h) => h.id !== id));
   };
 
+  const handleDeleteCampaign = async (id: string) => {
+    await api.deleteCampaign(id);
+    setCampaigns((prev) => prev.filter((c) => c.id !== id));
+    if (activeCampaignId === id) {
+      setActiveCampaignId(null);
+      setView('dashboard');
+    }
+  };
+
   if (booting) {
     return (
       <div className="forge-bg flex min-h-screen items-center justify-center">
@@ -224,6 +233,7 @@ export function App() {
       <main className="mx-auto w-full max-w-[1600px] flex-1 p-3 sm:p-4">
         {view === 'dashboard' && (
           <Dashboard
+            playerId={session.id}
             playerName={session.name}
             campaigns={campaigns}
             heroes={heroes}
@@ -243,6 +253,7 @@ export function App() {
               setActiveCampaignId(camp.id);
               setView('table');
             }}
+            onDeleteCampaign={handleDeleteCampaign}
           />
         )}
 

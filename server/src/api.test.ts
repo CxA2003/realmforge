@@ -265,7 +265,7 @@ describe('RealmForge server REST API integration', () => {
       player1Token,
     );
     const notesAfter = await api(`/api/campaigns/${campaignId}/notes`, { method: 'GET' }, player1Token);
-    assert.ok(notesAfter.data.some((n: { title: string }) => n.title.includes('Hooded Informant')));
+    assert.ok(notesAfter.data.some((n: { title: string }) => n.title.includes('Vespera Vance')));
 
     // Manual note CRUD
     const created = await api(
@@ -314,5 +314,83 @@ describe('RealmForge server REST API integration', () => {
     assert.equal(updatedHero.status, 200);
     assert.equal(updatedHero.data.weapons[0].name, 'Bloodglass Blade');
     assert.equal(updatedHero.data.hotbar[0].label, 'Bloodglass Blade');
+  });
+
+  it('reacts to dice rolls with DM narration, emits NPC dialogue & 3 party-aware suggestions, and deletes campaigns with owner check', async () => {
+    // 1. Roll triggers immediate DM consequence + 3 suggestedActions
+    const rollRes = await api(
+      `/api/campaigns/${campaignId}/roll`,
+      {
+        method: 'POST',
+        body: JSON.stringify({
+          skill: 'perception',
+          dc: 12,
+          reason: 'Spot hidden watchers',
+          triggerDm: true,
+        }),
+      },
+      player1Token,
+    );
+    assert.equal(rollRes.status, 200);
+    assert.ok(rollRes.data.message.roll.total >= 1);
+    assert.ok(rollRes.data.dmMessage && rollRes.data.dmMessage.content.length > 10);
+    const tailMsg =
+      rollRes.data.npcMessages?.length > 0
+        ? rollRes.data.npcMessages[rollRes.data.npcMessages.length - 1]
+        : rollRes.data.dmMessage;
+    assert.equal(tailMsg.suggestedActions.length, 3);
+
+    // 2. Social action emits NPC message with speaker name above bubble
+    const talkRes = await api(
+      `/api/campaigns/${campaignId}/action`,
+      { method: 'POST', body: JSON.stringify({ text: 'I talk to the stranger and ask what they know.' }) },
+      player1Token,
+    );
+    assert.equal(talkRes.status, 200);
+    assert.ok(Array.isArray(talkRes.data.npcMessages) && talkRes.data.npcMessages.length >= 1);
+    assert.equal(talkRes.data.npcMessages[0].senderRole, 'npc');
+    assert.ok(talkRes.data.npcMessages[0].senderName.length > 0);
+    const talkTail = talkRes.data.npcMessages[talkRes.data.npcMessages.length - 1];
+    assert.equal(talkTail.suggestedActions.length, 3);
+
+    // 3. Manual speakAs by owner creates NPC bubble; non-owner rejected with 403
+    const forbidSpeak = await api(
+      `/api/campaigns/${campaignId}/action`,
+      {
+        method: 'POST',
+        body: JSON.stringify({
+          text: 'Halt!',
+          speakAs: { name: 'Captain Vane', title: 'Gate Watch', role: 'npc' },
+        }),
+      },
+      player2Token,
+    );
+    assert.equal(forbidSpeak.status, 403);
+
+    const npcSpeak = await api(
+      `/api/campaigns/${campaignId}/action`,
+      {
+        method: 'POST',
+        body: JSON.stringify({
+          text: 'Show your seals before crossing the gate.',
+          speakAs: { name: 'Captain Vane', title: 'Gate Watch', role: 'npc' },
+        }),
+      },
+      player1Token,
+    );
+    assert.equal(npcSpeak.status, 200);
+    assert.equal(npcSpeak.data.playerMessage.senderRole, 'npc');
+    assert.equal(npcSpeak.data.playerMessage.senderName, 'Captain Vane');
+
+    // 4. Delete campaign: non-owner 403, owner 200, subsequent GET 404
+    const delForbid = await api(`/api/campaigns/${campaignId}`, { method: 'DELETE' }, player2Token);
+    assert.equal(delForbid.status, 403);
+
+    const delOk = await api(`/api/campaigns/${campaignId}`, { method: 'DELETE' }, player1Token);
+    assert.equal(delOk.status, 200);
+    assert.equal(delOk.data.ok, true);
+
+    const getDeleted = await api(`/api/campaigns/${campaignId}`, { method: 'GET' }, player1Token);
+    assert.equal(getDeleted.status, 404);
   });
 });
